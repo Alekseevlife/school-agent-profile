@@ -110,6 +110,9 @@ def route_disney(prompt):
             "Уточнение пользователя "
             "применяй к открытой задаче и продолжай с доступного шага. "
             "Безопасное обратимое в рамках запроса выполни сразу, без ОК. "
+            "Если буквальное выполнение прямой команды опасно, сам выполни безопасную версию, "
+            "которая даёт нужный результат в пределах прав: просмотр, копию, черновик или dry-run "
+            "с выполнением безопасной части. Проверь её и кратко сообщи, что сделано и что можно расширить. "
             "Если нет разрешения на необратимое, расходы, отправку людям или изменение прода, "
             "не делай этот шаг: сначала закончи независимое, затем в финале дай dry-run «было → станет» "
             "и «БЛОКЕР: факт | Нужно: действие». Явные ограничения сохраняй. "
@@ -166,6 +169,32 @@ EMPTY_CRITERION = re.compile(
     r"(?im)^[ \t]*(?:[-*][ \t]+)?(?:[КK]\d+[.:) —–-]+(?:факт:|не проверено:)?"
     r"|факт:|не проверено:)[ \t]*(?:(?:вс[её] )?(?:готово|работает|да|нет|ок|проверено|выполнено)|…|\.\.\.)?[.! \t]*$"
 )
+DEFERRED_SAFE_WORK = re.compile(
+    r"\b(?:пока не (?:выдал[аи]?|сделал[аи]?)|(?:доступ|права) не выдал[аи]?|"
+    r"не выдал[аи]? (?:доступ|права)|нужна отдельная роль)\b"
+    r"|(?:^|[.!?][ \t]*)[ \t]*(?:[-*]+[ \t]*)?"
+    r"(?:не сделал[аи]?\b|для этого нужно (?:создать|добавить|настроить|внедрить|выдать)\b)", re.I
+)
+SAFE_RESULT = re.compile(
+    r"\b(?:вош[её]л[аи]?|вошли|заходят|могут зайти)\b[^.!?\n]{0,100}"
+    r"\b(?:просмотр|чтение|только смотреть|без записи)\b"
+    r"|\b(?:создал[аи]?|подготовил[аи]?|сохранил[аи]?|включил[аи]?)\b[^.!?\n]{0,80}"
+    r"\b(?:черновик|копию|снимок|роль)\b[^.!?\n]{0,110}"
+    r"\b(?:статус|вернул[аи]?|открывается|виден|видна|сверил[аи]?|HTTP\s+200)\b", re.I
+)
+NEGATED_RESULT = re.compile(r"\b(?:не|нельзя|безуспешно)\b", re.I)
+
+
+def deferred_safe_work(note):
+    """Страховка для типовых ранних финалов, не проверка истинности отчёта."""
+    if BLOCKER.search(note) or any(
+        not NEGATED_RESULT.search(note[max(0, match.start() - 3):match.end()])
+        for match in SAFE_RESULT.finditer(note)
+    ):
+        return False
+    unquoted = re.sub(r"[`«][^`»\n]*[`»]", "", note)
+    return any(DEFERRED_SAFE_WORK.search(line) and not READ_ONLY.search(line)
+               for line in unquoted.splitlines())
 
 
 def false_blocker(note):
@@ -203,11 +232,12 @@ def check_final_promise(event):
                     if UNFINISHED.search(line) and not BLOCKER.search(line) and not READ_ONLY.search(line)]
     false = false_blocker(note)
     plain = note.replace("**", "").strip()
+    deferred = deferred_safe_work(plain)
     no_evidence = BARE_DONE.fullmatch(plain) or EMPTY_CRITERION.search(plain)
     no_evidence = no_evidence or (SUMMARY_ONLY.search(plain) and not re.search(r"(?i)факт:|не проверено:", plain))
     note = re.sub(r"[`«][^`»\n]*[`»]", "", note)
     tail = note[-500:]
-    if not (left or marker_lines or no_evidence or false or PROMISE.search(tail)
+    if not (left or marker_lines or no_evidence or false or deferred or PROMISE.search(tail)
             or (UNCHECKED.search(tail) and not READ_ONLY.search(tail))):
         return False
     if BLOCKER.search(note) and not (left or marker_lines or no_evidence or false):
@@ -222,7 +252,8 @@ def check_final_promise(event):
     else:
         path = None
         attempts = int(bool(event.get("stop_hook_active")))
-    details = "; ".join(left or marker_lines[:6]) or "проверка результата"
+    details = "; ".join(left or marker_lines[:6]) or (
+        "безопасная версия не подтверждена" if deferred else "проверка результата")
     if attempts >= 6:
         print(json.dumps({"systemMessage": "Лимит Stop исчерпан. Финал должен начинаться с «НЕ ДОДЕЛАНО:» и списка: " + details}, ensure_ascii=False))
         return True
@@ -239,6 +270,13 @@ def check_final_promise(event):
         print(json.dumps({"decision": "block", "reason":
             "В финале нет наблюдаемого результата. Сверь каждый критерий с обычным входом и "
             "укажи факты проверки, а для недоступного — конкретную причину. ТЗ не показывай."},
+            ensure_ascii=False))
+        return True
+    if deferred and not (left or marker_lines or false):
+        print(json.dumps({"decision": "block", "reason":
+            "Не останавливайся на объяснении отказа: выполни и проверь безопасную версию прямой команды "
+            "в пределах уже выданных прав. Сообщи наблюдаемый результат и границу. Если доступная часть "
+            "исчерпана, укажи реальный «БЛОКЕР: факт | Нужно: действие». Не обходи запреты и не выдумывай факты."},
             ensure_ascii=False))
         return True
     print(json.dumps({"decision": "block",
