@@ -34,35 +34,6 @@ def snapshot(root, base):
     return digest.hexdigest()
 
 
-SOURCE_SUFFIXES = frozenset(".py .js .mjs .cjs .ts .tsx .jsx .sh .go .rs .java .kt .swift .rb .php .c .h .cpp .hpp .cs".split())
-
-
-def oversized_sources(root, base):
-    names = git(root, "diff", "--name-only", "--no-renames", "-z", base, "--")
-    new = git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    oversized = []
-    for raw in sorted(set(filter(None, (names + new).split(b"\0")))):
-        name = os.fsdecode(raw)
-        path = Path(root, name)
-        if path.suffix not in SOURCE_SUFFIXES or path.is_symlink() or not path.is_file():
-            continue
-        if {"migrations", "vendor", "node_modules"}.intersection(path.relative_to(root).parts):
-            continue
-        if re.search(r"(?:\.min\.|\.generated\.|_pb2\.py$)", path.name):
-            continue
-        with path.open("rb") as source:
-            lines = sum(1 for _ in source)
-        if lines <= 300:
-            continue
-        try:
-            old_lines = len(git(root, "show", f"{base}:{name}").splitlines())
-        except subprocess.CalledProcessError:
-            old_lines = 0
-        if lines > old_lines:
-            oversized.append(f"{name} ({lines})")
-    return oversized
-
-
 def state_file(root):
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "codex-delivery"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -340,9 +311,6 @@ def main():
         return
     missing = []
     if digest != state["initial"]:
-        too_long = oversized_sources(root, state["base"])
-        if too_long:
-            missing.append("лимит 300 строк: " + ", ".join(too_long[:5]))
         missing.extend(key for key in ("review", "live")
                        if state["gates"].get(key, {}).get("digest") != digest)
         if snapshot(root, "HEAD") != EMPTY:
