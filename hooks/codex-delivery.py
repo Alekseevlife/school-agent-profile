@@ -2,6 +2,7 @@
 """Codex lifecycle gates for explicitly scoped Git changes."""
 # Эта версия опубликована через школьный контур SSH-подписей.
 # 2026-11-26: блокер требует внешнего препятствия. Разрешённые коммит, пуш, сообщение Джарвису и повторную проверку выполняй сам.
+from difflib import SequenceMatcher
 import hashlib
 import json
 import os
@@ -54,6 +55,9 @@ def route_disney(prompt):
     )):
         return
     voice = text.casefold().startswith("[голосовое сообщение сергея")
+    words = re.findall(r"\b[a-zа-яё]{5,7}\b", text.casefold())
+    named = any(SequenceMatcher(None, name, word).ratio() >= 5 / 6
+                for word in words for name in ("дисней", "диснея", "диснею", "диснеем", "disney"))
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
@@ -61,6 +65,10 @@ def route_disney(prompt):
              "даже если это разговорный вопрос или обрывок. Исключение — только одна очевидная "
              "простая команда без нюансов. Собери ТЗ молча, а в финале явно сверь критерии. "
              if voice else "") +
+            ("Возможный явный вызов Disney: учитывай опечатку, форму слова и голосовую расшифровку. "
+             "Если по смыслу Сергей просит применить этот процесс, используй Disney сразу и выбирай "
+             "масштаб по самой задаче. Не уточняй написание. "
+             if named else "") +
             (
             "Disney: применяй с начала этой задачи, даже если пользователь не назвал Disney. "
             "Перед первым действием определи конечный результат глазами пользователя, "
