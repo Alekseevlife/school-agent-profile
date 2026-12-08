@@ -137,6 +137,10 @@ UNFINISHED = re.compile(
     r"\b(?:выполнено частично|не опубликован\w*|после публикации|не проверял[аи]?|предстоит)\b",
     re.I,
 )
+INLINE_QUOTATION = re.compile(
+    r'«[^»\n]*»|“[^”\n]*”|„[^“\n]*“|"[^"\n]*"'
+    r'|(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)'
+)
 READ_ONLY = re.compile(r"только (?:локальное )?чтение|вне запроса|по (?:явному )?запрету", re.I)
 BLOCKER = re.compile(r"(?m)^\s*(?:[-*]\s+)?(?:\*\*)?БЛОКЕР:\s*\S[^\n]*\|\s*Нужно:\s*\S")
 
@@ -183,7 +187,7 @@ def deferred_safe_work(note):
         for match in SAFE_RESULT.finditer(note)
     ):
         return False
-    unquoted = re.sub(r"[`«][^`»\n]*[`»]", "", note)
+    unquoted = INLINE_QUOTATION.sub(" ", note)
     return any(DEFERRED_SAFE_WORK.search(line) and not READ_ONLY.search(line)
                for line in unquoted.splitlines())
 
@@ -219,15 +223,15 @@ def check_final_promise(event):
     note = event.get("last_assistant_message") or ""
     note = re.sub(r"(?ms)^\s*```[^\n]*\n.*?^\s*```[^\n]*$", "", note)
     note = re.sub(r"(?m)^[ \t]*>[^\n]*", "", note)
-    marker_lines = [line for line in note.splitlines()
-                    if UNFINISHED.search(line) and not BLOCKER.search(line) and not READ_ONLY.search(line)]
+    unquoted = INLINE_QUOTATION.sub(" ", note)
+    marker_lines = [line for line, raw_line in zip(unquoted.split("\n"), note.split("\n"))
+                    if UNFINISHED.search(line) and not BLOCKER.search(raw_line) and not READ_ONLY.search(line)]
     false = false_blocker(note)
     plain = note.replace("**", "").strip()
     deferred = deferred_safe_work(plain)
     no_evidence = BARE_DONE.fullmatch(plain) or EMPTY_CRITERION.search(plain)
     no_evidence = no_evidence or (SUMMARY_ONLY.search(plain) and not re.search(r"(?i)факт:|не проверено:", plain))
-    note = re.sub(r"[`«][^`»\n]*[`»]", "", note)
-    tail = note[-500:]
+    tail = unquoted[-500:]
     if not (left or marker_lines or no_evidence or false or deferred or PROMISE.search(tail)
             or (UNCHECKED.search(tail) and not READ_ONLY.search(tail))):
         return False
