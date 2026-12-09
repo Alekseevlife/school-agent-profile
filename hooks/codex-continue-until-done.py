@@ -86,6 +86,10 @@ VERIFY_REQUEST = re.compile(
     r"[^.!?\n]{0,160}\b(?:проверь(?:те)?|глянь(?:те)?|сверь(?:те)?)\b", re.I)
 ROUTE_FOLLOWUP = re.compile(
     r"^\s*(?:джарвис(?:\s+сервис)?|через\s+джарвис|используй\s+сервис\s+джарвиса|продолжай|глянь|проверь)[.!]?\s*$", re.I)
+STATUS_FOLLOWUP = re.compile(
+    r"^\s*(?:(?:ну(?:\s+и)?|так|вот\s+да),?\s+)?(?:что дальше|а дальше|что теперь|что делать дальше|"
+    r"что делать теперь будешь|что теперь будешь делать|как ид[её]т работа|что уже готово|"
+    r"как продвигается (?:работа|задача))\s*[?!.]*\s*$", re.I)
 PROOF = re.compile(r"^ПОДТВЕРЖДЕНО:\s*(\S.{8,})$", re.I)
 
 
@@ -205,7 +209,7 @@ def plan_state(path, expected_turn):
     plan = None
     goal = None
     needs_plan = verify = False
-    previous = (None, False, False)
+    previous = (None, False, False, [])
     has_request = False
     active_turn = root_turn = ""
     tracker_calls = set()
@@ -226,13 +230,13 @@ def plan_state(path, expected_turn):
                 active_turn = payload["turn_id"]
                 root = payload.get("root_turn_id") or active_turn
                 if root != root_turn:
-                    previous = (plan, needs_plan, verify)
+                    previous = (plan, needs_plan, verify, observations)
                     plan = None
                     goal = None
                     needs_plan = verify = False
                     tracker_calls.clear()
                     tracker_sessions.clear()
-                    observations.clear()
+                    observations = []
                     root_turn = root
             elif row.get("type") == "event_msg" and (
                 event == "user_message" or item.get("type") == "UserMessage"
@@ -241,9 +245,16 @@ def plan_state(path, expected_turn):
                 if not active_turn:
                     root_turn = f"message-{line_number}"
                 request = user_text(payload, item)
-                if ROUTE_FOLLOWUP.fullmatch(request):
+                preceding_plan = previous[0] if plan is None else plan
+                continues_open_work = STATUS_FOLLOWUP.fullmatch(request) and any(
+                    status in {"pending", "in_progress"} and not BLOCKER.match(step)
+                    for step, status in (preceding_plan or [])
+                )
+                if ROUTE_FOLLOWUP.fullmatch(request) or continues_open_work:
                     if plan is None:
-                        plan, needs_plan, verify = previous
+                        plan, needs_plan, verify, prior_observations = previous
+                        if continues_open_work:
+                            observations = prior_observations
                     if plan is None and has_request and "джарвис" in request.casefold():
                         needs_plan = True
                 else:
@@ -251,10 +262,12 @@ def plan_state(path, expected_turn):
                     goal = None
                     verify = bool(VERIFY_REQUEST.search(request))
                     needs_plan = verify or bool(NUMBERED_STEPS.search(request))
+                previous = (None, False, False, [])
                 has_request = True
                 tracker_calls.clear()
                 tracker_sessions.clear()
-                observations.clear()
+                if not continues_open_work:
+                    observations.clear()
             elif row.get("type") == "response_item":
                 steps = plan_from_call(payload)
                 call_id = payload.get("call_id")
