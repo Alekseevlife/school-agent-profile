@@ -47,6 +47,18 @@ def save(path, state):
     temp.replace(path)
 
 
+def profile_has_disney_rules():
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        with (home / "AGENTS.md").open(encoding="utf-8") as handle:
+            rules = handle.read(32768)
+    except (OSError, UnicodeError):
+        return False
+    return ("Режимы Disney в личном Codex" in rules
+            and "disney/references/codex-workflow.md" in rules
+            and "disney/references/visual-design.md" in rules)
+
+
 def route_disney(prompt):
     text = prompt.strip()
     if not text or text.startswith((
@@ -62,6 +74,18 @@ def route_disney(prompt):
         re.search(r"\b(?:экран|интерфейс|страниц|дашборд|ui\b)\w*", text, re.I)
         and re.search(r"\b(?:создай|переделай|переработай|измени|добавь|размести|оформи|нарисуй|сделай)\b", text, re.I)
     )
+    if profile_has_disney_rules():
+        context = (
+            "Выбери подходящий режим Disney из AGENTS.md для текущего запроса. "
+            "В многошаговой или неоднозначной задаче Постановщик ТЗ — sergey_spec_planner. "
+            + ("Распознана голосовая расшифровка Сергея. " if voice else "")
+            + ("Возможный явный вызов Disney, включая опечатку или голосовую расшифровку. " if named else "")
+            + ("Примени «Визуал по смыслу задачи» к изменению экрана. " if ui_change else "")
+        )
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": context.strip(),
+        }}, ensure_ascii=False))
+        return
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
@@ -141,6 +165,23 @@ INLINE_QUOTATION = re.compile(
     r'«[^»\n]*»|“[^”\n]*”|„[^“\n]*“|"[^"\n]*"'
     r'|(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)'
 )
+RECIPIENT_INSTALLATION = re.compile(
+    r"(?:^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?|(?<=[.!?])[ \t]+)"
+    r"На (?:компьютере|устройстве) получателя "
+    r"установку (?:я )?не проверял[аи]?(?:[.!]|$)", re.I,
+)
+RECIPIENT_INSTRUCTIONS = re.compile(
+    r"\bполучатель\s+(?:открыва\w*|откро\w*|запуска\w*|запуст\w*|устанавлива\w*|установ\w*)", re.I,
+)
+INSTALLATION_QUESTION = re.compile(
+    r"(?:(?:(?:а|и)\s+)?как\s+(?:(?:мне|самому|самой|правильно|лучше)\s+){0,2}"
+    r"(?:установить|инсталлировать)\b[^.!?\n]*"
+    r"|(?!.*\b(?:установи(?:ть|те)?|инсталлируй\w*)\b)"
+    r"[^.!?\n]{0,100}\bустанов(?:ится|ятся)(?:[ ,]+(?:да|как надо|сам[аи]?|автоматически))*)\?", re.I,
+)
+VERIFY_INSTALLATION = re.compile(
+    r"\b(?:провер\w*|прогон\w*|прогони\w*|свер\w*|протест\w*|убед\w*|глянь\w*|посмотр\w*)\b", re.I,
+)
 READ_ONLY = re.compile(r"только (?:локальное )?чтение|вне запроса|по (?:явному )?запрету", re.I)
 BLOCKER = re.compile(r"(?m)^\s*(?:[-*]\s+)?(?:\*\*)?БЛОКЕР:\s*\S[^\n]*\|\s*Нужно:\s*\S")
 
@@ -211,6 +252,50 @@ def false_blocker(note):
     return False
 
 
+def informational_install_request(transcript, turn_id):
+    """Recognize a recent installation question without rescanning the rollout."""
+    if not transcript or not turn_id:
+        return False
+    try:
+        with Path(transcript).open("rb") as handle:
+            start = max(0, handle.seek(0, 2) - 65536)
+            handle.seek(start)
+            lines = handle.read(65536).splitlines()
+    except OSError:
+        return False
+    request = ""
+    for line in reversed(lines[bool(start):]):
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        if row.get("type") == "event_msg" and kind == "task_started":
+            return (payload.get("turn_id") == turn_id and bool(INSTALLATION_QUESTION.fullmatch(request))
+                    and not VERIFY_INSTALLATION.search(request))
+        if request:
+            continue
+        if row.get("type") == "event_msg" and kind == "user_message":
+            value = payload.get("message")
+        elif row.get("type") == "response_item" and kind == "message" and payload.get("role") == "user":
+            content = payload.get("content")
+            if not isinstance(content, list):
+                continue
+            value = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                              and part.get("type") == "input_text" and isinstance(part.get("text"), str))
+        else:
+            continue
+        if isinstance(value, str) and not value.lstrip().startswith(("<hook_prompt ", "Stop hook feedback:")):
+            # Jarvis appends a transport instruction in its own paragraph.
+            request = value.partition("\n\nВ промежуточных комментариях начни с «Статус: »")[0].strip()
+    return False
+
+
 def check_final_promise(event):
     left, scope = [], event.get("turn_id")
     transcript = event.get("transcript_path")
@@ -224,8 +309,17 @@ def check_final_promise(event):
     note = re.sub(r"(?ms)^\s*```[^\n]*\n.*?^\s*```[^\n]*$", "", note)
     note = re.sub(r"(?m)^[ \t]*>[^\n]*", "", note)
     unquoted = INLINE_QUOTATION.sub(" ", note)
-    marker_lines = [line for line, raw_line in zip(unquoted.split("\n"), note.split("\n"))
-                    if UNFINISHED.search(line) and not BLOCKER.search(raw_line) and not READ_ONLY.search(line)]
+    instruction_answer = (
+        not left and RECIPIENT_INSTRUCTIONS.search(unquoted)
+        and any(RECIPIENT_INSTALLATION.search(line) for line in unquoted.splitlines())
+        and informational_install_request(transcript, event.get("turn_id"))
+    )
+    marker_lines = [
+        line for line, raw_line in zip(unquoted.split("\n"), note.split("\n"))
+        if UNFINISHED.search(
+            RECIPIENT_INSTALLATION.sub("", line) if instruction_answer else line
+        ) and not BLOCKER.search(raw_line) and not READ_ONLY.search(line)
+    ]
     false = false_blocker(note)
     plain = note.replace("**", "").strip()
     deferred = deferred_safe_work(plain)
@@ -249,6 +343,12 @@ def check_final_promise(event):
         attempts = int(bool(event.get("stop_hook_active")))
     details = "; ".join(left or marker_lines[:6]) or (
         "безопасная версия не подтверждена" if deferred else "проверка результата")
+    if left:
+        details += (
+            ". Если журнал оставил старый открытый план после update_plan с переменной, "
+            "передай весь актуальный список шагов явно или прямо вызови "
+            "codex-continue-until-done.py plan и выведи полный маркер CODEX_PROFILE_PLAN_V1"
+        )
     if attempts >= 6:
         print(json.dumps({"systemMessage": "Лимит Stop исчерпан. Финал должен начинаться с «НЕ ДОДЕЛАНО:» и списка: " + details}, ensure_ascii=False))
         return True
